@@ -172,13 +172,31 @@ def _interp_matrix_from_support_jax(k_support, pk_zk, k_out):
     return jax.vmap(lambda row: _loglog_interp(logk, row, k_out))(logpk)
 
 
+def _tophat_from_trig(x, sx, cx):
+    return jnp.where(jnp.abs(x) < 1.0e-5, 1.0 - x**2 / 10.0, 3.0 * (sx - x * cx) / x**3)
+
+
+@jax.custom_jvp
 def _tophat_k(x):
     x = jnp.asarray(x)
-    return jnp.where(
-        jnp.abs(x) < 1.0e-5,
-        1.0 - x**2 / 10.0,
-        3.0 * (jnp.sin(x) - x * jnp.cos(x)) / x**3,
-    )
+    return _tophat_from_trig(x, jnp.sin(x), jnp.cos(x))
+
+
+@_tophat_k.defjvp
+def _tophat_k_jvp(primals, tangents):
+    (x,) = primals
+    (dx,) = tangents
+    x = jnp.asarray(x)
+    sx, cx = jnp.sin(x), jnp.cos(x)
+    # W' = 3 [(x^2 - 3) sin x + 3 x cos x] / x^4.  Below |x| = 0.2 this closed
+    # form cancels (error ~ 1e-15 / x^3), so use the Taylor series
+    # -x/5 + x^3/70 - x^5/2520 + x^7/166320, whose first omitted term
+    # x^9/17297280 is ~1e-11 relative to the leading term at the switch.
+    x2 = x * x
+    dw_exact = 3.0 * ((x2 - 3.0) * sx + 3.0 * x * cx) / x**4
+    dw_series = x * (-1 / 5 + x2 * (1 / 70 + x2 * (-1 / 2520 + x2 / 166320)))
+    dw = jnp.where(jnp.abs(x) < 0.2, dw_series, dw_exact)
+    return _tophat_from_trig(x, sx, cx), dw * dx
 
 
 def _comoving_matter_density(omega_m):
