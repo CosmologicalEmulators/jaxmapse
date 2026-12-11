@@ -229,24 +229,26 @@ def _ah(a, cosmo: HMCodeCosmology, lcdm=False):
     )
 
 
-def _growth_rhs(a, u, cosmo, lcdm):
-    d_val, v_val = u
-    fv = -(2.0 + _ah(a, cosmo, lcdm) / _hubble2(a, cosmo, lcdm)) * v_val / a
-    fd = 1.5 * _omega_m_a(a, cosmo, lcdm) * d_val / a**2
-    return jnp.array([v_val, fv + fd])
-
-
-def _rk4_step(u, a_pair, cosmo, lcdm):
-    a0, a1 = a_pair
-    h = a1 - a0
-    k1 = _growth_rhs(a0, u, cosmo, lcdm)
-    k2 = _growth_rhs(a0 + 0.5 * h, u + 0.5 * h * k1, cosmo, lcdm)
-    k3 = _growth_rhs(a0 + 0.5 * h, u + 0.5 * h * k2, cosmo, lcdm)
-    k4 = _growth_rhs(a1, u + h * k3, cosmo, lcdm)
-    return u + h * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
+def _growth_matrix(a, cosmo, lcdm):
+    """Matrix A(a) of the linear growth ODE u' = A(a) u, with u = (D, dD/da)."""
+    zero = jnp.zeros_like(a)
+    row0 = jnp.stack([zero, jnp.ones_like(a)], -1)
+    row1 = jnp.stack(
+        [
+            1.5 * _omega_m_a(a, cosmo, lcdm) / a**2,
+            -(2.0 + _ah(a, cosmo, lcdm) / _hubble2(a, cosmo, lcdm)) / a,
+        ],
+        -1,
+    )
+    return jnp.stack([row0, row1], -2)
 
 
 def _growth_tables_jax(cosmo: HMCodeCosmology, lcdm=False, na=2000):
+    """Growth tables (a_grid, D, integral of D/a da) from RK4 on the growth ODE.
+
+    The ODE is linear, so each RK4 step is a 2x2 matrix; the same scheme is
+    written as step matrices that are combined with an associative scan.
+    """
     a_init = 1.0e-4
     a_grid = jnp.linspace(a_init, 1.0, na)
     f_init = 1.0 - _omega_m_a(a_init, cosmo, lcdm)
@@ -254,11 +256,20 @@ def _growth_tables_jax(cosmo: HMCodeCosmology, lcdm=False, na=2000):
     v0 = (1.0 - 3.0 * f_init / 5.0) * a_init ** (-3.0 * f_init / 5.0)
     u0 = jnp.array([d0, v0])
 
-    def scan_step(u, a_pair):
-        u_next = _rk4_step(u, a_pair, cosmo, lcdm)
-        return u_next, u_next
+    a0, a1 = a_grid[:-1], a_grid[1:]
+    h = (a1 - a0)[:, None, None]
+    eye = jnp.eye(2)
+    a_start = _growth_matrix(a0, cosmo, lcdm)
+    a_mid = _growth_matrix(a0 + 0.5 * h[:, 0, 0], cosmo, lcdm)
+    a_end = _growth_matrix(a1, cosmo, lcdm)
+    k1 = a_start
+    k2 = a_mid @ (eye + 0.5 * h * k1)
+    k3 = a_mid @ (eye + 0.5 * h * k2)
+    k4 = a_end @ (eye + h * k3)
+    steps = eye + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    products = jax.lax.associative_scan(lambda first, second: second @ first, steps)
+    states = products @ u0
 
-    _, states = jax.lax.scan(scan_step, u0, (a_grid[:-1], a_grid[1:]))
     growth = jnp.concatenate([u0[None, :], states], axis=0)[:, 0]
     integrand = growth / a_grid
     increments = 0.5 * jnp.diff(a_grid) * (integrand[1:] + integrand[:-1])
