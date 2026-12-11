@@ -629,10 +629,9 @@ R_G_ASYM_DEN = (
 )
 
 
-def _sici_fast(x):
+def _sici_from_trig(x, sx, cx):
     t = x * x
     invt = 1.0 / t
-    sx, cx = jnp.sin(x), jnp.cos(x)
 
     f_rat = (_evalpoly(invt, P_F_RAT1) / _evalpoly(invt, Q_F_RAT1)) / x
     g_rat = (_evalpoly(invt, R_G_RAT1) / _evalpoly(invt, S_G_RAT1)) * invt
@@ -656,6 +655,20 @@ def _sici_fast(x):
     si = jnp.where(is_small, si_small, si_large)
     ci = jnp.where(is_small, ci_small, ci_large)
     return si, ci
+
+
+@jax.custom_jvp
+def _sici_fast(x):
+    return _sici_from_trig(x, jnp.sin(x), jnp.cos(x))
+
+
+@_sici_fast.defjvp
+def _sici_fast_jvp(primals, tangents):
+    (x,) = primals
+    (dx,) = tangents
+    sx, cx = jnp.sin(x), jnp.cos(x)
+    # dSi/dx = sin(x) / x and dCi/dx = cos(x) / x.
+    return _sici_from_trig(x, sx, cx), (sx / x * dx, cx / x * dx)
 
 
 def _wnfw_fast_jax(x, c, ln1pc):
