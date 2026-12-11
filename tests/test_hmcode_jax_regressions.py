@@ -16,7 +16,11 @@ from jaxmapse import (
     load_emulator,
     predict_baryonic_discontinuity,
 )
-from jaxmapse.hmcode import _piecewise_akima_interpolation
+from jaxmapse.hmcode import (
+    _piecewise_akima_interpolation,
+    _sici_fast,
+    _tophat_k,
+)
 
 PARAMS = jnp.array([3.044, 0.9649, 67.36, 0.02237, 0.12, 0.06, -1.0, 0.0])
 Z_FINE = jnp.linspace(0.0, 3.5, 150)
@@ -415,3 +419,40 @@ def test_baryonic_smart_reuses_compilation_across_large_feature_shifts(
             rtol=5.0e-4,
             atol=2.0e-5,
         )
+
+
+def _taylor_tophat_derivative(x):
+    # d/dx [1 - x^2/10 + x^4/280 - x^6/15120 + x^8/1330560 - x^10/172972800]
+    return -x / 5 + x**3 / 70 - x**5 / 2520 + x**7 / 166320 - x**9 / 17297280
+
+
+def test_sici_derivative_is_exact_in_every_branch():
+    # Branch edges of the Si/Ci approximation are x = 4 and x = 12.
+    x = np.concatenate([np.logspace(-6, 4, 400), [4.0, 12.0, 3.999999, 12.000001]])
+    dsi = np.asarray(jax.vmap(jax.grad(lambda t: _sici_fast(t)[0]))(x))
+    dci = np.asarray(jax.vmap(jax.grad(lambda t: _sici_fast(t)[1]))(x))
+    # dSi/dx = sin(x)/x and dCi/dx = cos(x)/x exactly.
+    # Compare x * derivative (so the 1/x growth at small x does not matter).
+    np.testing.assert_allclose(x * dsi, np.sin(x), rtol=0.0, atol=1.0e-14)
+    np.testing.assert_allclose(x * dci, np.cos(x), rtol=0.0, atol=1.0e-14)
+    assert np.all(np.isfinite(dsi)) and np.all(np.isfinite(dci))
+
+
+def test_tophat_derivative_matches_series_and_closed_form():
+    # Small x: compare with the Taylor series (the closed form cancels there).
+    x_small = jnp.logspace(-8, -0.8, 200)
+    dw = jax.vmap(jax.grad(_tophat_k))(x_small)
+    np.testing.assert_allclose(
+        dw, _taylor_tophat_derivative(x_small), rtol=1.0e-12, atol=0.0
+    )
+    # Large x: compare with jax.grad of the textbook closed form.  The closed
+    # form itself loses ~1e-15 / x^3 to cancellation, hence the x-dependent atol.
+    x_large = jnp.logspace(-0.7, 3, 300)
+    dw = jax.vmap(jax.grad(_tophat_k))(x_large)
+    reference = jax.vmap(
+        jax.grad(lambda t: 3.0 * (jnp.sin(t) - t * jnp.cos(t)) / t**3)
+    )(x_large)
+    np.testing.assert_allclose(dw, reference, rtol=1.0e-10, atol=1.0e-14)
+    # The primal is unchanged and finite exactly at the origin.
+    assert float(_tophat_k(jnp.array(0.0))) == 1.0
+    assert float(jax.grad(_tophat_k)(jnp.array(0.0))) == 0.0
